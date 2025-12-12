@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import React, { useState, useRef, useEffect } from "react";
 import { ChatMessage } from "@/components/ChatMessage";
 import { ChatInput } from "@/components/ChatInput";
 import { WelcomeScreen } from "@/components/WelcomeScreen";
@@ -7,6 +7,7 @@ import { faqData } from "@/lib/faqData";
 import { findBestMatch } from "@/lib/faqMatcher";
 import { useToast } from "@/hooks/use-toast";
 import { Loader2 } from "lucide-react";
+import { supabase } from "@/integrations/supabase/client";
 
 interface Message {
   role: "user" | "assistant";
@@ -17,6 +18,7 @@ const Index = () => {
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const sessionIdRef = useRef<string>(Math.random().toString(36).substring(2) + Date.now().toString(36));
   const { toast } = useToast();
 
   const scrollToBottom = () => {
@@ -27,7 +29,30 @@ const Index = () => {
     scrollToBottom();
   }, [messages]);
 
-  const callAI = async (message: string): Promise<string> => {
+  const saveToDatabase = async (
+    userMessage: string,
+    botResponse: string,
+    responseType: "faq" | "ai"
+  ) => {
+    try {
+      await supabase.from("chat_messages").insert({
+        session_id: sessionIdRef.current,
+        user_message: userMessage,
+        bot_response: botResponse,
+        response_type: responseType,
+      });
+    } catch (error) {
+      console.error("Error saving to database:", error);
+    }
+  };
+
+  const callAI = async (message: string, history: Message[]): Promise<string> => {
+    // Build conversation history for context
+    const conversationHistory = history.map((msg) => ({
+      role: msg.role,
+      content: msg.content,
+    }));
+
     const response = await fetch(
       `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/chat`,
       {
@@ -36,7 +61,10 @@ const Index = () => {
           "Content-Type": "application/json",
           Authorization: `Bearer ${import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY}`,
         },
-        body: JSON.stringify({ message }),
+        body: JSON.stringify({ 
+          message,
+          history: conversationHistory 
+        }),
       }
     );
 
@@ -64,13 +92,16 @@ const Index = () => {
       const match = findBestMatch(input, faqData);
 
       let assistantResponse: string;
+      let responseType: "faq" | "ai";
 
       if (match && match.score > 0.6) {
         // Use FAQ answer if we have a good match
         assistantResponse = match.faq.answer;
+        responseType = "faq";
       } else {
-        // Fallback to AI if no good FAQ match
-        assistantResponse = await callAI(input);
+        // Fallback to AI if no good FAQ match - pass current messages as history
+        assistantResponse = await callAI(input, messages);
+        responseType = "ai";
       }
 
       const assistantMessage: Message = {
@@ -78,6 +109,9 @@ const Index = () => {
         content: assistantResponse,
       };
       setMessages((prev) => [...prev, assistantMessage]);
+
+      // Save to database
+      await saveToDatabase(input, assistantResponse, responseType);
     } catch (error) {
       console.error("Error processing message:", error);
       toast({
@@ -95,6 +129,7 @@ const Index = () => {
 
   const handleClearChat = () => {
     setMessages([]);
+    sessionIdRef.current = crypto.randomUUID();
   };
 
   return (
